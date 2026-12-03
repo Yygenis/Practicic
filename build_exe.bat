@@ -1,9 +1,8 @@
 @echo off
-chcp 65001 >nul
-echo === Збірка Нагадувалки в .exe ===
-python -m pip install --upgrade pip
-python -m pip install PySide6 pyinstaller
-python -m PyInstaller --noconsole --onefile --clean --name Nagaduvalka reminder_app.py
+echo === Building FM.exe ===
+py -m pip install --upgrade pip
+py -m pip install PySide6 pyinstaller
+py -m PyInstaller --noconsole --onefile --clean --icon=app_icon.ico --add-data "app_icon.ico;." --name FM reminder_app.py
 echo.
-echo Готово! Файл: dist\Nagaduvalka.exe
+echo Done! File: dist\FM.exe
 pause

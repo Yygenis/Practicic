@@ -1,5 +1,5 @@
 """
-Нагадувалка v2 (PySide6 + SQLite)
+Нагадувалка v2.2 (PySide6 + SQLite + LAN)
 
 Швидкий старт:  py -m pip install PySide6   ->   py reminder_app.py
 Збірка .exe:    build_exe.bat
@@ -11,16 +11,18 @@ import html
 import json
 import math
 import os
+import socket
 import sqlite3
 import sys
 import time
+import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from PySide6.QtCore import (QAbstractNativeEventFilter, QDate, QDateTime,
+from PySide6.QtCore import (QAbstractNativeEventFilter, QDate,
                             QEasingCurve, QLockFile, QMimeData, QObject,
-                            QPoint, QPointF, QRectF, Qt, QTime, QTimer,
-                            QVariantAnimation, Signal)
+                            QPoint, QPointF, QRectF, Qt, QThread, QTime,
+                            QTimer, QVariantAnimation, Signal)
 from PySide6.QtGui import (QAction, QColor, QDrag, QFont, QGuiApplication,
                            QIcon, QPainter, QPen, QPixmap)
 from PySide6.QtWidgets import (QApplication, QCalendarWidget, QCheckBox,
@@ -32,6 +34,10 @@ from PySide6.QtWidgets import (QApplication, QCalendarWidget, QCheckBox,
                                QTimeEdit, QToolButton, QVBoxLayout, QWidget)
 
 APP_NAME = "Нагадувалка"
+APP_USER_MODEL_ID = "ToolboxUkraine.Nagaduvalka.Desktop.2"
+LAN_DISCOVERY_PORT = 45454
+LAN_TRANSFER_PORT = 45455
+
 DATA_DIR = Path(os.environ.get("NAGADUVALKA_DATA")
                 or (Path(os.environ.get("APPDATA", str(Path.home()))) / "Nagaduvalka"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -112,8 +118,44 @@ QCalendarWidget QAbstractItemView:disabled { color: #525966; }
 
 
 # ==========================================================================
-# Допоміжне
+# Іконка програми та допоміжні функції
 # ==========================================================================
+def resource_path(rel_path: str) -> Path:
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base / rel_path
+
+
+def build_app_icon() -> QIcon:
+    """Повертає QIcon із файлу app_icon.ico або малює її програмно (без білої заглушки Windows)."""
+    ico_file = resource_path("app_icon.ico")
+    if ico_file.exists():
+        icon = QIcon(str(ico_file))
+        if not icon.isNull():
+            return icon
+
+    icon = QIcon()
+    for sz in (16, 24, 32, 48, 64, 128, 256):
+        pm = QPixmap(sz, sz)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        pad = sz * 0.06
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#3B82F6"))
+        p.drawEllipse(QRectF(pad, pad, sz - 2 * pad, sz - 2 * pad))
+        p.setPen(QPen(QColor("#FFFFFF"), max(1.5, sz * 0.08), Qt.SolidLine, Qt.RoundCap))
+        c = sz / 2.0
+        p.drawLine(QPointF(c, c), QPointF(c, sz * 0.24))
+        p.drawLine(QPointF(c, c), QPointF(sz * 0.69, sz * 0.60))
+        p.setPen(QPen(QColor("#181B20"), max(1.0, sz * 0.03)))
+        p.setBrush(QColor("#EF4444"))
+        br = sz * 0.15
+        p.drawEllipse(QPointF(sz * 0.76, sz * 0.24), br, br)
+        p.end()
+        icon.addPixmap(pm)
+    return icon
+
+
 def fmt_minutes(m):
     if m == 0:
         return "Зараз"
@@ -189,11 +231,11 @@ def set_autostart(enabled):
     try:
         if enabled:
             if getattr(sys, "frozen", False):
-                cmd = f'"{sys.executable}"'
+                cmd = f'"{sys.executable}" --background'
             else:
                 pyw = Path(sys.executable).with_name("pythonw.exe")
                 exe = pyw if pyw.exists() else Path(sys.executable)
-                cmd = f'"{exe}" "{Path(__file__).resolve()}"'
+                cmd = f'"{exe}" "{Path(__file__).resolve()}" --background'
             winreg.SetValueEx(key, "Nagaduvalka", 0, winreg.REG_SZ, cmd)
         else:
             try:
@@ -202,6 +244,165 @@ def set_autostart(enabled):
                 pass
     finally:
         winreg.CloseKey(key)
+
+
+# ==========================================================================
+# Локальна мережа (UDP автопошук + прямий TCP-опитувач + ручні IP)
+# ==========================================================================
+def get_local_ipv4_list():
+    """Повертає всі активні локальні IPv4-адреси ПК (ігноруючи loopback та link-local)."""
+    ips = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if not ip.startswith("127.") and not ip.startswith("169.254."):
+                ips.add(ip)
+    except Exception:
+        pass
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            if not ip.startswith("127."):
+                ips.add(ip)
+    except Exception:
+        pass
+    return list(ips)
+
+
+def get_broadcast_addresses():
+    """Повертає широкомовні адреси для всіх мережевих інтерфейсів ПК."""
+    targets = {"255.255.255.255"}
+    for ip in get_local_ipv4_list():
+        parts = ip.split(".")
+        if len(parts) == 4:
+            targets.add(f"{parts[0]}.{parts[1]}.{parts[2]}.255")
+    return list(targets)
+
+
+class LanNetworkWorker(QThread):
+    """Фоновий потік пошуку учасників у локальній мережі та прийому задач."""
+    peers_updated = Signal(list)
+    task_received = Signal(dict)
+
+    def __init__(self, get_user_name, get_manual_ips=None):
+        super().__init__()
+        self.get_user_name = get_user_name
+        self.get_manual_ips = get_manual_ips or (lambda: [])
+        self.node_id = uuid.uuid4().hex
+        self.running = True
+        self._peers = {}
+        self._tcp_port = LAN_TRANSFER_PORT
+
+    @property
+    def tcp_port(self):
+        return self._tcp_port
+
+    def run(self):
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        udp.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        try:
+            udp.bind(("0.0.0.0", LAN_DISCOVERY_PORT))
+        except OSError:
+            pass
+        udp.settimeout(0.3)
+
+        tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            tcp.bind(("0.0.0.0", LAN_TRANSFER_PORT))
+            self._tcp_port = LAN_TRANSFER_PORT
+        except OSError:
+            tcp.bind(("0.0.0.0", 0))
+            self._tcp_port = tcp.getsockname()[1]
+        tcp.listen(8)
+        tcp.settimeout(0.25)
+
+        last_beacon = 0.0
+        last_sig = None
+        local_ips = set(get_local_ipv4_list())
+
+        while self.running:
+            now = time.time()
+            # 1. Розсилаємо маячок у всі підмережі + на ручні IP кожні 2 сек
+            if now - last_beacon >= 2.0:
+                local_ips = set(get_local_ipv4_list())
+                payload = json.dumps({
+                    "app": "NagaduvalkaLAN",
+                    "node_id": self.node_id,
+                    "name": self.get_user_name() or socket.gethostname(),
+                    "tcp_port": self._tcp_port,
+                }, ensure_ascii=False).encode("utf-8")
+
+                targets = set(get_broadcast_addresses())
+                for mip in self.get_manual_ips():
+                    if mip and mip not in local_ips:
+                        targets.add(mip.strip())
+
+                for target in targets:
+                    try:
+                        udp.sendto(payload, (target, LAN_DISCOVERY_PORT))
+                    except OSError:
+                        pass
+                last_beacon = now
+
+            # 2. Слухаємо вхідні маячки від колег
+            try:
+                data, addr = udp.recvfrom(2048)
+                msg = json.loads(data.decode("utf-8"))
+                nid = msg.get("node_id")
+                if msg.get("app") == "NagaduvalkaLAN" and nid and nid != self.node_id:
+                    self._peers[nid] = {
+                        "id": nid,
+                        "name": str(msg.get("name") or addr[0]),
+                        "ip": addr[0],
+                        "port": int(msg.get("tcp_port") or LAN_TRANSFER_PORT),
+                        "last_seen": now,
+                    }
+            except (socket.timeout, json.JSONDecodeError, OSError, ValueError):
+                pass
+
+            # 3. Видаляємо офлайн-учасників (> 10 сек без сигналу)
+            expired = [k for k, v in self._peers.items() if now - v["last_seen"] > 10.0]
+            for k in expired:
+                del self._peers[k]
+
+            peer_list = sorted(
+                [{"id": v["id"], "name": v["name"], "ip": v["ip"], "port": v["port"]}
+                 for v in self._peers.values()],
+                key=lambda x: (x["name"].lower(), x["ip"])
+            )
+            sig = tuple((p["id"], p["name"], p["ip"], p["port"]) for p in peer_list)
+            if sig != last_sig:
+                last_sig = sig
+                self.peers_updated.emit(peer_list)
+
+            # 4. Прийом задач по TCP
+            try:
+                conn, addr = tcp.accept()
+                with conn:
+                    chunks = []
+                    while True:
+                        part = conn.recv(4096)
+                        if not part:
+                            break
+                        chunks.append(part)
+                    raw = b"".join(chunks).decode("utf-8")
+                    if raw:
+                        task_msg = json.loads(raw)
+                        if task_msg.get("type") == "task" and task_msg.get("text"):
+                            task_msg["sender_ip"] = addr[0]
+                            self.task_received.emit(task_msg)
+            except (socket.timeout, json.JSONDecodeError, OSError):
+                pass
+
+        udp.close()
+        tcp.close()
+
+    def stop(self):
+        self.running = False
+        self.wait(1500)
 
 
 # ==========================================================================
@@ -356,7 +557,6 @@ class WheelColumn(QWidget):
             self.update()
             self.value_changed.emit(self.value())
             return
-        # Найкоротший шлях по колу (через 23 -> 00 або 59 -> 00)
         diff = (target - self._offset + self.count / 2) % self.count - self.count / 2
         self._anim.stop()
         self._anim.setStartValue(self._offset)
@@ -403,7 +603,6 @@ class WheelColumn(QWidget):
         self._drag_y = None
         self.setCursor(Qt.OpenHandCursor)
         if not self._moved:
-            # Клік по верхній або нижній частині барабана перемикає на ±1
             y = e.position().y()
             if y < self.ITEM_H:
                 self.setValue((self.value() - 1) % self.count, animate=True)
@@ -418,18 +617,15 @@ class WheelColumn(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height()
 
-        # Темний фон барабана
         p.setPen(QPen(QColor("#353B46"), 1))
         p.setBrush(QColor("#1D2128"))
         p.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 10, 10)
 
-        # Центральна підсвічена смуга активного значення (як в iOS)
         mid_y = (h - self.ITEM_H) / 2
         p.setPen(QPen(QColor(59, 130, 246, 140), 1))
         p.setBrush(QColor(59, 130, 246, 38))
         p.drawRoundedRect(QRectF(4, mid_y, w - 8, self.ITEM_H), 7, 7)
 
-        # Малювання чисел із плавним згасанням до країв
         center_idx = int(math.floor(self._offset))
         frac = self._offset - center_idx
         for rel in range(-2, 3):
@@ -497,7 +693,6 @@ class CustomDateTimeDialog(QDialog):
                                      "padding:8px 12px;font-weight:600;color:#93C5FD;")
             lay.addWidget(day_banner)
 
-        # Швидкі пресети годин
         presets_row = QHBoxLayout()
         presets_row.setSpacing(6)
         for hh, mm in ((9, 0), (12, 0), (15, 0), (18, 0)):
@@ -507,7 +702,6 @@ class CustomDateTimeDialog(QDialog):
             presets_row.addWidget(b)
         lay.addLayout(presets_row)
 
-        # Барабан вибору годин та хвилин у стилі iPhone
         time_box = QHBoxLayout()
         time_box.setSpacing(10)
         time_lbl = QLabel("Час:")
@@ -562,6 +756,7 @@ class CustomDateTimeDialog(QDialog):
             self._confirm()
         else:
             super().keyPressEvent(e)
+
 
 class PriorityPicker(QWidget):
     """Один кружок; клік розкриває три (червоний/жовтий/зелений); вибір згортає назад."""
@@ -620,7 +815,7 @@ class RadialMenu(QWidget):
     SIZE = 440
     RING = 114
     DEAD = 35
-    OUTER = 166          # межа активної зони часу; далі — сіра зона скасування
+    OUTER = 166
     HALF_SECTOR = 34
     ACCENT = QColor("#3B82F6")
 
@@ -632,7 +827,7 @@ class RadialMenu(QWidget):
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.setFixedSize(self.SIZE, self.SIZE)
         self.values = [5, 30, 45, 60, 120]
-        self.hover = 0          # 0..4 або None (= скасувати)
+        self.hover = 0
 
     def popup_at(self, gpos: QPoint):
         screen = QGuiApplication.screenAt(gpos) or QGuiApplication.primaryScreen()
@@ -650,7 +845,7 @@ class RadialMenu(QWidget):
             return 0
         if dist > self.OUTER:
             return None
-        ang = math.degrees(math.atan2(dy, dx))     # вправо 0, вниз 90, вліво 180, вгору -90
+        ang = math.degrees(math.atan2(dy, dx))
         for idx, axis in ((2, 0), (3, 90), (4, 180), (1, -90)):
             if abs((ang - axis + 180) % 360 - 180) <= self.HALF_SECTOR:
                 return idx
@@ -669,19 +864,16 @@ class RadialMenu(QWidget):
         centers = [c0, c0 + QPointF(0, -r), c0 + QPointF(r, 0), c0 + QPointF(0, r), c0 + QPointF(-r, 0)]
         cancel = self.hover is None
 
-        # Зовнішнє сіре кільце (зона скасування за межами часу)
         p.setPen(QPen(QColor(160, 168, 182, 220) if cancel else QColor(120, 128, 140, 110), 2))
         p.setBrush(QColor(82, 88, 98, 215) if cancel else QColor(42, 46, 54, 155))
         p.drawEllipse(c0, 212, 212)
 
-        # Підпис у зовнішньому сірому кільці (вгорі та знизу)
         p.setPen(QColor("#FFFFFF") if cancel else QColor("#B4BCC8"))
         f_cancel = QFont("Segoe UI", 9, QFont.Bold if cancel else QFont.Normal)
         p.setFont(f_cancel)
         p.drawText(QRectF(c0.x() - 90, c0.y() - 205, 180, 22), Qt.AlignCenter, "✕ СКАСУВАТИ")
         p.drawText(QRectF(c0.x() - 90, c0.y() + 183, 180, 22), Qt.AlignCenter, "✕ СКАСУВАТИ")
 
-        # Внутрішнє коло (активна зона вибору часу)
         p.setPen(QPen(QColor(255, 255, 255, 45), 1.5, Qt.DashLine))
         p.setBrush(QColor(20, 23, 29, 235))
         p.drawEllipse(c0, self.OUTER, self.OUTER)
@@ -708,7 +900,7 @@ class RadialMenu(QWidget):
 
 
 class SnoozeButton(QWidget):
-    chosen = Signal(int)   # хвилини
+    chosen = Signal(int)
 
     def __init__(self, get_values):
         super().__init__()
@@ -964,10 +1156,11 @@ class NotificationWindow(Card):
 
 
 # ==========================================================================
-# Створення задачі (Alt+Space)
+# Створення задачі (Alt+Space) + реальна відправка по локальній мережі
 # ==========================================================================
 class CreateWindow(Card):
     created = Signal()
+    sent_to_peer = Signal(dict, str, float, int)   # peer_dict, text, due_ts, priority
 
     def __init__(self, store, settings, get_peers=None):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
@@ -991,14 +1184,17 @@ class CreateWindow(Card):
         self.edit.setMinimumHeight(38)
         self.edit.returnPressed.connect(lambda: self._quick(0))
 
-        # Вибір виконавця (неактивний, якщо в мережі лише 1 користувач)
+        # Вибір виконавця з локальної мережі
         assignee_row = QHBoxLayout()
         lbl_for = QLabel("Для кого:")
         lbl_for.setStyleSheet("color:#9AA3B0;font-size:12px;")
         self.assignee_box = QComboBox()
         self.assignee_box.setMinimumHeight(32)
+        self.lan_badge = QLabel()
+        self.lan_badge.setStyleSheet("color:#6B7380;font-size:11px;")
         assignee_row.addWidget(lbl_for)
         assignee_row.addWidget(self.assignee_box, 1)
+        assignee_row.addWidget(self.lan_badge)
 
         self.qbtns = []
         grid = QGridLayout()
@@ -1010,7 +1206,6 @@ class CreateWindow(Card):
             self.qbtns.append(b)
             grid.addWidget(b, i // 2, i % 2)
 
-        # Кастомна кнопка вибору власного часу з красивим діалогом-календарем
         self.btn_pick_dt = QPushButton()
         self.btn_pick_dt.setMinimumHeight(38)
         self.btn_pick_dt.clicked.connect(self._open_dt_picker)
@@ -1050,6 +1245,32 @@ class CreateWindow(Card):
             self._sync_custom_btn()
         self.edit.setFocus()
 
+    def refresh_peers(self):
+        """Оновлює список учасників у локальній мережі (навіть якщо вікно вже відкрите)."""
+        prev_data = self.assignee_box.currentData()
+        me = self.settings["user_name"]
+        peers = self.get_peers()
+        self.assignee_box.clear()
+        self.assignee_box.addItem(f"{me} (Я)", None)
+        for peer in peers:
+            self.assignee_box.addItem(f"🌐 {peer['name']} ({peer['ip']})", peer)
+
+        # Зберігаємо попередній вибір, якщо цей колега ще в мережі
+        if isinstance(prev_data, dict):
+            for idx in range(1, self.assignee_box.count()):
+                item_peer = self.assignee_box.itemData(idx)
+                if item_peer and item_peer.get("id") == prev_data.get("id"):
+                    self.assignee_box.setCurrentIndex(idx)
+                    break
+
+        self.assignee_box.setEnabled(len(peers) > 0)
+        if peers:
+            self.lan_badge.setText(f"● У мережі: {len(peers)}")
+            self.lan_badge.setStyleSheet("color:#22C55E;font-size:11px;font-weight:600;")
+        else:
+            self.lan_badge.setText("Лише ти в мережі")
+            self.lan_badge.setStyleSheet("color:#6B7380;font-size:11px;")
+
     def open_new(self):
         self.edit.clear()
         self.edit.setStyleSheet("")
@@ -1057,15 +1278,8 @@ class CreateWindow(Card):
         self.prio.open = False
         self.prio._fit()
 
-        # Оновлення списку виконавців (якщо 1 у мережі — блокуємо вибір)
-        me = self.settings["user_name"]
-        peers = [p for p in self.get_peers() if p and p != me]
-        self.assignee_box.clear()
-        self.assignee_box.addItem(f"{me} (Я)", me)
-        for peer in peers:
-            self.assignee_box.addItem(peer, peer)
+        self.refresh_peers()
         self.assignee_box.setCurrentIndex(0)
-        self.assignee_box.setEnabled(len(peers) > 0)
 
         self._labels = []
         for b, q in zip(self.qbtns, self.settings["quick"]):
@@ -1095,8 +1309,13 @@ class CreateWindow(Card):
             self.edit.setFocus()
             return
         creator = self.settings["user_name"]
-        assignee = self.assignee_box.currentData() or creator
-        self.store.add(text, dt.timestamp(), self.prio.value, creator, assignee)
+        target_peer = self.assignee_box.currentData()
+        if isinstance(target_peer, dict):
+            self.hide()
+            self.sent_to_peer.emit(target_peer, text, dt.timestamp(), self.prio.value)
+            return
+
+        self.store.add(text, dt.timestamp(), self.prio.value, creator, creator)
         self.hide()
         self.created.emit()
 
@@ -1168,6 +1387,13 @@ class TaskRow(QFrame):
             dl = QLabel(fmt_due(t["due_at"]))
             dl.setStyleSheet(f"color:{'#EF4444' if overdue else '#9AA3B0'};font-size:12px;")
             lay.addWidget(dl)
+            # Кнопка переслати задачу колезі в локальній мережі
+            if ctl.network_peers:
+                fwd = QToolButton()
+                fwd.setText("↗")
+                fwd.setToolTip("Переслати задачу колезі в мережі")
+                fwd.clicked.connect(lambda _=False, task=t: ctl.forward_task_dialog(task))
+                lay.addWidget(fwd)
             ok, rm = QToolButton(), QToolButton()
             ok.setText("✓")
             ok.setToolTip("Виконано")
@@ -1355,6 +1581,9 @@ class TaskListWindow(QMainWindow):
 
         title = QLabel(APP_NAME)
         title.setStyleSheet("font-size:18px;font-weight:700;")
+        self.lan_status = QLabel("● Локальна мережа: пошук...")
+        self.lan_status.setStyleSheet("color:#9AA3B0;font-size:12px;margin-left:10px;")
+
         new = QPushButton("＋ Нова задача")
         new.setObjectName("primary")
         new.clicked.connect(ctl.new_task)
@@ -1362,6 +1591,7 @@ class TaskListWindow(QMainWindow):
         gear.clicked.connect(ctl.open_settings)
         head = QHBoxLayout()
         head.addWidget(title)
+        head.addWidget(self.lan_status)
         head.addStretch()
         head.addWidget(new)
         head.addWidget(gear)
@@ -1377,6 +1607,17 @@ class TaskListWindow(QMainWindow):
         lay.setContentsMargins(18, 14, 18, 14)
         lay.addLayout(head)
         lay.addWidget(self.tabs, 1)
+
+    def update_lan_status(self, peers: list):
+        if peers:
+            names = ", ".join(p["name"] for p in peers[:4])
+            if len(peers) > 4:
+                names += f" +{len(peers) - 4}"
+            self.lan_status.setText(f"● У мережі ({len(peers)}): {names}")
+            self.lan_status.setStyleSheet("color:#22C55E;font-size:12px;font-weight:600;margin-left:10px;")
+        else:
+            self.lan_status.setText("● У мережі: інших ПК поки не знайдено")
+            self.lan_status.setStyleSheet("color:#6B7380;font-size:12px;margin-left:10px;")
 
     @staticmethod
     def _scroll(box):
@@ -1472,7 +1713,7 @@ class SettingsDialog(QDialog):
 
         self.sound = QCheckBox("Звуковий сигнал")
         self.sound.setChecked(settings["sound"])
-        self.auto = QCheckBox("Запускати разом із Windows")
+        self.auto = QCheckBox("Запускати разом із Windows (фоново у трей)")
         self.auto.setChecked(settings["autostart"])
         self.auto.setEnabled(sys.platform == "win32")
         self.rerem = QSpinBox()
@@ -1486,7 +1727,7 @@ class SettingsDialog(QDialog):
             return l
 
         left, right = QVBoxLayout(), QVBoxLayout()
-        left.addWidget(title("Твоє ім'я"))
+        left.addWidget(title("Твоє ім'я (видиме в мережі)"))
         left.addWidget(self.name)
         left.addWidget(title("Колесо відкладення"))
         left.addLayout(wheel_form)
@@ -1531,22 +1772,35 @@ def make_tray_icon(count=0, hidden_alert=False):
     pm.fill(Qt.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
+    p.setRenderHint(QPainter.SmoothPixmapTransform)
 
-    if hidden_alert and count > 0:
-        # Підсвічування золотистим ореолом, якщо користувач сховав активну задачу
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(245, 158, 11, 120))
-        p.drawEllipse(QPointF(32, 32), 32, 32)
-        p.setBrush(QColor("#F59E0B"))
-        p.drawEllipse(QPointF(32, 32), 26, 26)
+    ico_file = resource_path("app_icon.ico")
+    base_icon = QIcon(str(ico_file)) if ico_file.exists() else QIcon()
+
+    if not base_icon.isNull():
+        if hidden_alert and count > 0:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(245, 158, 11, 190))
+            p.drawRoundedRect(QRectF(0, 0, 64, 64), 14, 14)
+            p.drawPixmap(4, 4, base_icon.pixmap(56, 56))
+        else:
+            p.drawPixmap(0, 0, base_icon.pixmap(64, 64))
     else:
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#3B82F6"))
-        p.drawEllipse(QPointF(32, 32), 28, 28)
+        if hidden_alert and count > 0:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(245, 158, 11, 120))
+            p.drawEllipse(QPointF(32, 32), 32, 32)
+            p.setBrush(QColor("#F59E0B"))
+            p.drawEllipse(QPointF(32, 32), 26, 26)
+        else:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#3B82F6"))
+            p.drawEllipse(QPointF(32, 32), 28, 28)
 
-    p.setPen(QPen(QColor("#FFFFFF"), 5, Qt.SolidLine, Qt.RoundCap))
-    p.drawLine(32, 32, 32, 15)
-    p.drawLine(32, 32, 44, 38)
+        p.setPen(QPen(QColor("#FFFFFF"), 5, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(32, 32, 32, 15)
+        p.drawLine(32, 32, 44, 38)
+
     if count > 0:
         p.setPen(Qt.NoPen)
         p.setBrush(QColor("#EF4444"))
@@ -1576,12 +1830,10 @@ class HotkeyFilter(QAbstractNativeEventFilter):
 
     def register(self):
         try:
-            # Спочатку пробуємо Alt + Space
             if ctypes.windll.user32.RegisterHotKey(None, self.ID, self.MOD_ALT | self.MOD_NOREPEAT, self.VK_SPACE):
                 self.ok = True
                 self.shortcut_label = "Alt+Space"
                 return True
-            # Якщо Alt+Space зайнято (наприклад PowerToys Run), ставимо Ctrl+Alt+N
             if ctypes.windll.user32.RegisterHotKey(None, self.ID, self.MOD_ALT | self.MOD_CONTROL | self.MOD_NOREPEAT, self.VK_N):
                 self.ok = True
                 self.shortcut_label = "Ctrl+Alt+N"
@@ -1619,7 +1871,7 @@ class Controller(QObject):
         self.seen, self.current_id = set(), None
         self.user_hidden, self.hidden_at, self.dnd = False, 0.0, False
         self._tray_state = (-1, False)
-        self.network_peers = []     # заготовка для локальної мережі (версія 2)
+        self.network_peers = []
 
         self.notif = NotificationWindow(lambda: self.settings["wheel"], self.settings["win_pos"])
         self.notif.done.connect(lambda i: self.resolve(i, "done"))
@@ -1631,7 +1883,14 @@ class Controller(QObject):
 
         self.create_win = CreateWindow(self.store, self.settings, lambda: self.network_peers)
         self.create_win.created.connect(self.on_created)
+        self.create_win.sent_to_peer.connect(self._send_task_to_peer)
         self.list_win = TaskListWindow(self)
+
+        # Запускаємо фоновий потік локальної мережі
+        self.lan_worker = LanNetworkWorker(lambda: self.settings["user_name"])
+        self.lan_worker.peers_updated.connect(self._on_peers_updated)
+        self.lan_worker.task_received.connect(self._on_lan_task_received)
+        self.lan_worker.start()
 
         self.tray = QSystemTrayIcon(make_tray_icon(0, False), self)
         self.tray.setToolTip(APP_NAME)
@@ -1666,10 +1925,84 @@ class Controller(QObject):
         self.minute.start(60000)
         QTimer.singleShot(300, self.tick)
 
+    def _on_peers_updated(self, peers: list):
+        self.network_peers = peers
+        self.list_win.update_lan_status(peers)
+        if self.create_win.isVisible():
+            self.create_win.refresh_peers()
+
+    def _send_task_to_peer(self, peer: dict, text: str, due_ts: float, priority: int):
+        creator = self.settings["user_name"]
+        payload = {
+            "type": "task",
+            "text": text,
+            "due_at": due_ts,
+            "priority": priority,
+            "creator": creator,
+            "assignee": peer["name"],
+        }
+        ok, err = send_task_over_lan(peer["ip"], peer["port"], payload)
+        if ok:
+            self.tray.showMessage(
+                APP_NAME,
+                f"Задачу «{text}» передано для {peer['name']} ({fmt_due(due_ts)}).",
+                QSystemTrayIcon.Information,
+                3500
+            )
+        else:
+            ans = QMessageBox.question(
+                None,
+                APP_NAME,
+                f"Не вдалося доставити задачу для {peer['name']} ({peer['ip']}).\n"
+                f"Зберегти її собі локально?\n\nДеталі: {err}",
+                QMessageBox.Yes | QMessageBox.No
+            )
+            if ans == QMessageBox.Yes:
+                self.store.add(text, due_ts, priority, creator, creator)
+                self.refresh_all()
+
+    def forward_task_dialog(self, task: dict):
+        if not self.network_peers:
+            QMessageBox.information(self.list_win, APP_NAME, "У локальній мережі зараз немає інших активних учасників.")
+            return
+        items = [f"{p['name']} ({p['ip']})" for p in self.network_peers]
+        choice, ok = QInputDialog.getItem(
+            self.list_win,
+            "Переслати задачу",
+            f"Кому в локальній мережі передати «{task['text']}»?",
+            items,
+            0,
+            False
+        )
+        if ok and choice:
+            idx = items.index(choice)
+            peer = self.network_peers[idx]
+            self._send_task_to_peer(peer, task["text"], task["due_at"], task["priority"])
+
+    def _on_lan_task_received(self, msg: dict):
+        text = str(msg.get("text", "")).strip()
+        if not text:
+            return
+        due_at = float(msg.get("due_at", time.time()))
+        priority = int(msg.get("priority", 1))
+        creator = str(msg.get("creator") or msg.get("sender_ip") or "Колега")
+        me = self.settings["user_name"]
+
+        self.store.add(text, due_at, priority, creator, me)
+        self.refresh_all()
+        if not self.dnd:
+            self.tray.showMessage(
+                f"Нова задача від {creator}",
+                f"{text} ({fmt_due(due_at)})",
+                QSystemTrayIcon.Information,
+                4500
+            )
+            if self.settings["sound"]:
+                QApplication.beep()
+
     def set_hotkey_label(self, label):
         self.act_new.setText(f"Нова задача   ({label})")
 
-    # --- дії ---
     def new_task(self):
         self.create_win.open_new()
 
@@ -1746,10 +2079,10 @@ class Controller(QObject):
             self.open_list()
 
     def quit(self):
+        self.lan_worker.stop()
         self.tray.hide()
         self.app.quit()
 
-    # --- основний цикл ---
     def _show_due(self, due, beep):
         t = due[0]
         self.current_id = t["id"]
@@ -1797,15 +2130,23 @@ class Controller(QObject):
 
 # ==========================================================================
 def main():
+    # Відокремлюємо іконку від стандартного python.exe у панелі завдань Windows
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+        except Exception:
+            pass
+
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setQuitOnLastWindowClosed(False)
+    app.setWindowIcon(build_app_icon())
     app.setStyleSheet(STYLE)
 
     lock = QLockFile(str(DATA_DIR / "app.lock"))
     if not lock.tryLock(100):
         QMessageBox.information(None, APP_NAME,
-                                "Програма вже запущена. Шукай іконку годинника в треї біля годинника Windows.")
+                                "Програма вже запущена. Шукай іконку в треї біля годинника Windows.")
         return 0
 
     if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -1818,13 +2159,16 @@ def main():
             return 0
         settings["user_name"] = name.strip()
 
-    # Автозапуск увімкнено за замовчуванням при першому запуску (далі керується в налаштуваннях)
-    if settings.is_first_run and settings["autostart"]:
+    is_background = "--background" in sys.argv
+
+    # Оновлюємо запис в автозапуску, щоб гарантовано передавався прапорець --background
+    if settings["autostart"]:
         try:
             set_autostart(True)
         except Exception:
             pass
-        settings.save()
+        if settings.is_first_run:
+            settings.save()
 
     ctl = Controller(app, settings)
     hk = None
@@ -1833,14 +2177,16 @@ def main():
         app.installNativeEventFilter(hk)
         if hk.register():
             ctl.set_hotkey_label(hk.shortcut_label)
-        else:
+        elif not is_background:
             ctl.tray.showMessage(APP_NAME, "Alt+Space зайнято іншою програмою. "
                                            "Нову задачу можна створити через трей.",
                                  QSystemTrayIcon.Warning, 6000)
-    else:
+    elif not is_background:
         ctl.tray.showMessage(APP_NAME, "Глобальна гаряча клавіша працює лише у Windows.",
                              QSystemTrayIcon.Information, 3000)
-    if len(ctl.store.active()) == 0:
+
+    # Відкриваємо вікно створення задачі ТІЛЬКИ при ручному запуску програми, а не при старті Windows
+    if not is_background and len(ctl.store.active()) == 0:
         QTimer.singleShot(500, ctl.new_task)
 
     code = app.exec()
